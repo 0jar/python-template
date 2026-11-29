@@ -1,0 +1,205 @@
+# One-time setup for new repos:
+# 1. PyPI: add pending publisher at https://pypi.org/manage/account/publishing/
+#    (project: my-package, owner: user, repo: my-package, workflow: publish.yml, env: pypi).
+# 2. GitHub repo Settings -> Environments: create 'pypi' and 'codeberg' environments,
+#    allow 'v*' tags (or no restriction) under Deployment branches and tags and store
+#    CODEBERG_TOKEN (scopes: write:package, write:repository) inside 'codeberg'.
+name: Publish to PyPI and Codeberg
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to create or update (for example v0.1.0)"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test and build distributions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.0
+        with:
+          enable-cache: true
+
+      - name: Set up Python
+        run: uv python install 3.11
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Run linter, type checker, and test suite
+        run: |
+          uv run ruff format --check .
+          uv run ruff check .
+          uv run mypy src tests
+          uv run pytest
+
+      - name: Build sdist and wheel
+        run: uv build
+
+      - name: Upload distribution artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-dists
+          path: dist/
+
+  publish-pypi:
+    name: Publish to PyPI with PEP 740 provenance
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/p/my-package
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Publish distributions and attestations to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          attestations: true
+          skip-existing: true
+
+  publish-codeberg:
+    name: Publish to Codeberg PyPI registry
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: codeberg
+      url: https://codeberg.org/0jar/-/packages/pypi/my-package
+    permissions:
+      contents: read
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v10.4.0
+
+      - name: Publish distributions to Codeberg
+        env:
+          UV_PUBLISH_URL: https://codeberg.org/api/packages/0jar/pypi
+          UV_PUBLISH_USERNAME: 0jar
+          UV_PUBLISH_PASSWORD: ${{ secrets.CODEBERG_TOKEN || secrets.CODEBERG_PACKAGES_TOKEN }}
+          SIMPLE_URL: https://codeberg.org/api/packages/0jar/pypi/simple/my-package/
+        run: |
+          set -euo pipefail
+          if [ -z "$UV_PUBLISH_PASSWORD" ]; then
+            echo "ERROR: Set CODEBERG_TOKEN (or CODEBERG_PACKAGES_TOKEN) in the 'codeberg' environment." >&2
+            exit 1
+          fi
+          EXISTING=$(curl -fsS "$SIMPLE_URL" 2>/dev/null || true)
+          TO_UPLOAD=()
+          for filepath in dist/*; do
+            fname=$(basename "$filepath")
+            if printf '%s' "$EXISTING" | grep -Fq ">${fname}<"; then
+              echo "Skipping already published file on Codeberg: ${fname}"
+            else
+              TO_UPLOAD+=("$filepath")
+            fi
+          done
+          if [ "${#TO_UPLOAD[@]}" -gt 0 ]; then
+            uv publish "${TO_UPLOAD[@]}"
+          fi
+
+  codeberg-release:
+    name: Create Codeberg Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+    runs-on: ubuntu-latest
+    environment:
+      name: codeberg
+      url: https://codeberg.org/0jar/my-package/releases
+    permissions:
+      contents: read
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Generate SHA-256 checksums
+        run: (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
+
+      - name: Create or update Codeberg Release
+        env:
+          CODEBERG_TOKEN: ${{ secrets.CODEBERG_TOKEN || secrets.CODEBERG_PACKAGES_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "$CODEBERG_TOKEN" ]; then
+            echo "ERROR: Set CODEBERG_TOKEN (or CODEBERG_PACKAGES_TOKEN) with write:repository in the 'codeberg' environment." >&2
+            exit 1
+          fi
+          API="https://codeberg.org/api/v1/repos/0jar/my-package"
+          AUTH="Authorization: token ${CODEBERG_TOKEN}"
+
+          REL_JSON=$(curl -fsS -H "$AUTH" "${API}/releases/tags/${TAG}" 2>/dev/null || true)
+          if [ -z "$REL_JSON" ]; then
+            PAYLOAD=$(python3 -c 'import json, os; print(json.dumps({"tag_name": os.environ["TAG"], "name": os.environ["TAG"]}))')
+            REL_JSON=$(curl -fsS -X POST -H "$AUTH" -H "Content-Type: application/json" -d "$PAYLOAD" "${API}/releases")
+          fi
+          REL_ID=$(printf '%s' "$REL_JSON" | python3 -c 'import sys, json; print(json.load(sys.stdin)["id"])')
+
+          EXISTING_ASSETS=$(curl -fsS -H "$AUTH" "${API}/releases/${REL_ID}/assets")
+          for filepath in dist/*; do
+            fname=$(basename "$filepath")
+            OLD_ID=$(printf '%s' "$EXISTING_ASSETS" | python3 -c 'import sys, json; fn = sys.argv[1]; print(next((a["id"] for a in json.load(sys.stdin) if a.get("name") == fn), ""))' "$fname")
+            if [ -n "$OLD_ID" ]; then
+              curl -fsS -X DELETE -H "$AUTH" "${API}/releases/${REL_ID}/assets/${OLD_ID}"
+            fi
+            curl -fsS -X POST -H "$AUTH" -F "attachment=@${filepath}" "${API}/releases/${REL_ID}/assets?name=${fname}" >/dev/null
+          done
+
+  github-release:
+    name: Create GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.tag != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download distribution artifacts
+        uses: actions/download-artifact@v8
+        with:
+          name: release-dists
+          path: dist/
+
+      - name: Generate SHA-256 checksums
+        run: (cd dist && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --repo "$REPO" --clobber
+          else
+            gh release create "$TAG" dist/* --repo "$REPO" --title "$TAG" --generate-notes
+          fi
