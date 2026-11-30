@@ -8,9 +8,9 @@ This repo is public so feel free to fork or borrow from it, though it is tailore
 
 - src/ package layout built with hatchling and uv, with PEP 561 py.typed marker and a minimal CLI entry point
 - ruff formatting and linting (including Bandit S rules), `mypy --strict`, .editorconfig and pytest
-- A universal uv.lock pin check in [tests/test_pins.py](tests/test_pins.py) that works across Python 3.11+
-- Matrix CI workflow in [.github/workflows/ci.yml](.github/workflows/ci.yml) (Python 3.11, 3.12, and 3.13)
-- Release workflow in [.github/workflows/publish.yml](.github/workflows/publish.yml) that tests and builds once, then publishes to PyPI (OIDC Trusted Publishing + PEP 740 attestations), Codeberg's PyPI registry, Codeberg Releases, and GitHub Releases with SHA256SUMS.txt
+- A uv.lock pin check in [tests/test_pins.py](tests/test_pins.py) that tests across Python 3.11+
+- Matrix CI workflow in [.github/workflows/ci.yml](.github/workflows/ci.yml) (Python 3.11, 3.12, 3.13 and 3.14)
+- Release workflow in [.github/workflows/publish.yml](.github/workflows/publish.yml) that verifies the release tag against both HEAD and pyproject.toml, tests and builds once, then publishes to PyPI (OIDC Trusted Publishing + PEP 740 attestations), Codeberg's PyPI registry, Codeberg Releases, and GitHub Releases with SHA256SUMS.txt
 - Starter [LICENSE](LICENSE) (MIT), [SECURITY.md](SECURITY.md) and [init_project.py](init_project.py) bootstrap script
 
 ## Starting a new project
